@@ -12,6 +12,7 @@
  * Available providers:
  *   anthropic  — api.anthropic.com  (override with ANTHROPIC_BASE_URL)
  *   ollama     — localhost:11434    (override with OLLAMA_BASE_URL)
+ *   cheaperInference, freeAI — hosted chat, require gateway auth and a provider key (see README)
  *
  * modelOverride: maps the incoming model name to a different name on the target provider.
  * Useful for routing Claude Code's claude-* model names to local Ollama models:
@@ -21,7 +22,7 @@
  *   whenModel('claude-haiku-4-5', chain(ollamaHaiku, anthropic))
  *     → haiku requests go to qwen3:8b locally, fall back to Anthropic if Ollama is down
  */
-import { firstMatch, whenModel, anthropic, ollama } from './index';
+import { firstMatch, whenModel, anthropic, ollama, cheaperInference, freeAI } from './index';
 
 export const router = firstMatch([
   whenModel(/^ollama\//i, ollama),  // ollama/* stays on Ollama — failures surface loudly instead of silently billing Anthropic
@@ -30,4 +31,4 @@ export const router = firstMatch([
 ]);
 
 // Re-export providers so users can reference them without a second import
-export { anthropic, ollama };
+export { anthropic, ollama, cheaperInference, freeAI };

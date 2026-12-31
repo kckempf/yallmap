@@ -211,6 +211,37 @@ fallback when Ollama is unreachable (and you've configured a real Anthropic
 API key). The default routes `ollama/*` to Ollama only — failures surface
 loudly rather than silently billing Anthropic.
 
+### Hosted chat routes
+
+For text chat, you can route an explicit model alias to Cheaper Inference or
+FreeAI. Configure [gateway authentication](#authentication) first. Any client
+with a valid gateway key can use the routes you enable. Set the corresponding
+key on the gateway and add only the desired rule(s) inside `firstMatch([...])`
+in `src/routing/config.ts`. Rebuild and restart the gateway.
+
+```typescript
+// CHEAPER_INFERENCE_API_KEY
+whenModel('paid-chat', { ...cheaperInference, modelOverride: 'gpt-4.1-mini' }),
+// FREEAI_API_KEY
+whenModel('free-chat', { ...freeAI, modelOverride: 'auto/chat:free' }),
+```
+
+Send the configured alias as `model` to `POST /v1/messages` with your
+`x-gateway-key`. Both adapters translate JSON and streaming Chat Completions.
+They replace client headers with the provider's own credentials. Missing
+gateway authentication, a missing provider key or a changed endpoint stops
+dispatch. Setting a key alone enables no routes. Unmatched names still go to
+Anthropic, so check the exact alias before sending a prompt.
+
+The selected service receives the conversation, including system text and
+tool results. Adding a fallback with `chain` can share it with another service.
+Cheaper Inference charges the gateway owner's account. Custom aliases are
+unknown to `costGuard`. The gateway requests streaming usage from Cheaper
+Inference. Token counts can be zero when a service omits usage. Check billing
+directly with the provider. Some [FreeAI backends](https://www.freeai.com/privacy)
+may train on submitted data. Keep secrets and private code out of prompts.
+Use text inputs only. Model support for tools varies.
+
 ### Helpers
 
 | Helper | Description |
