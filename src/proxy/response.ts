@@ -27,6 +27,19 @@ export async function handleResponse(
 
   span.setAttribute('gen_ai.system', provider.name);
 
+  // A hosted error may echo details of the gateway's API key, even on a stream.
+  function hostedError() {
+    span.setStatus({ code: SpanStatusCode.ERROR });
+    span.end();
+    return Response.json({
+      type: 'error', error: { type: 'api_error', message: 'upstream request failed' },
+    }, { status: upstream.statusCode >= 400 ? upstream.statusCode : 502 });
+  }
+  if (adapter.gatewayHeaders && upstream.statusCode !== 200) {
+    for await (const _ of upstream.body) { /* drain */ }
+    return hostedError();
+  }
+
   if (captureContent) {
     const messages = Array.isArray(parsedBody.messages) ? parsedBody.messages : [];
     const prompt = typeof parsedBody.system === 'string'
@@ -38,6 +51,7 @@ export async function handleResponse(
   const responseHeaders = new Headers();
   for (const [key, value] of Object.entries(upstream.headers)) {
     if (!value || HOP_BY_HOP.has(key)) continue;
+    if (adapter.gatewayHeaders && key !== 'content-type') continue;
     if (Array.isArray(value)) value.forEach((v) => responseHeaders.append(key, v));
     else responseHeaders.set(key, value);
   }
@@ -77,7 +91,10 @@ export async function handleResponse(
     const translated = adapter.translateResponse(JSON.parse(responseBody.toString('utf8')));
     responseBody = Buffer.from(JSON.stringify(translated));
     responseHeaders.set('content-length', String(responseBody.byteLength));
-  } catch { /* best-effort; fall through with original body */ }
+  } catch {
+    if (adapter.gatewayHeaders) return hostedError();
+    // Other adapters fall through with the original body.
+  }
 
   try {
     const responseJson = JSON.parse(responseBody.toString('utf8')) as Record<string, unknown>;

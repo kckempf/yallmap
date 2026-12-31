@@ -1,4 +1,5 @@
 import { Transform } from 'node:stream';
+import { StringDecoder } from 'node:string_decoder';
 import type { ProviderAdapter } from './types';
 
 const path = '/v1/chat/completions';
@@ -91,16 +92,19 @@ export function translateRequest(body: Record<string, unknown>): Record<string, 
     ? { ...body, system: body.system ? `/no_think\n${body.system}` : '/no_think' }
     : body;
 
-  const result: Record<string, unknown> = { model, messages: translateMessages(effectiveBody) };
+  const result = translateChatRequest({ ...effectiveBody, model });
+  // Ollama omits usage on streams unless explicitly requested. Other compatible
+  // services may report usage automatically or reject this optional field.
+  if (body.stream === true) result.stream_options = { include_usage: true };
+  return result;
+}
+
+/** Shared Chat Completions payload, without Ollama's prefix or thinking token. */
+export function translateChatRequest(body: Record<string, unknown>): Record<string, unknown> {
+  const result: Record<string, unknown> = { model: body.model, messages: translateMessages(body) };
 
   if (typeof body.max_tokens === 'number')   result.max_tokens = body.max_tokens;
   if (body.stream !== undefined)             result.stream = body.stream;
-  // OpenAI-compatible streaming drops the usage object from the wire unless
-  // the caller explicitly asks for it. Without this flag, Langfuse charts
-  // and any other downstream consumer see input/output tokens of 0 on every
-  // streaming Ollama span — there's no way to recover the count after the
-  // fact. The non-streaming path already carries usage in the body.
-  if (body.stream === true)                  result.stream_options = { include_usage: true };
   if (typeof body.temperature === 'number')  result.temperature = body.temperature;
   if (typeof body.top_p === 'number')        result.top_p = body.top_p;
   if (Array.isArray(body.stop_sequences))    result.stop = body.stop_sequences;
@@ -129,7 +133,7 @@ function mapFinishReason(finishReason: string | null): string | null {
   return finishReason;
 }
 
-export function translateResponse(body: Record<string, unknown>): Record<string, unknown> {
+export function translateResponse(body: Record<string, unknown>, { hosted = false } = {}): Record<string, unknown> {
   const choices = Array.isArray(body.choices) ? body.choices : [];
   const choice = (choices[0] ?? {}) as Record<string, unknown>;
   const message = (choice.message ?? {}) as Record<string, unknown>;
@@ -141,7 +145,7 @@ export function translateResponse(body: Record<string, unknown>): Record<string,
   // Text content (prefer content over reasoning)
   const text = (typeof message.content === 'string' && message.content)
     ? message.content
-    : (typeof message.reasoning === 'string' ? message.reasoning : '');
+    : (!hosted && typeof message.reasoning === 'string' ? message.reasoning : '');
   if (text) contentBlocks.push({ type: 'text', text });
 
   // Tool calls
@@ -150,7 +154,12 @@ export function translateResponse(body: Record<string, unknown>): Record<string,
     const t = tc as Record<string, unknown>;
     const fn = (t.function ?? {}) as Record<string, unknown>;
     let input: unknown = {};
-    try { input = JSON.parse(typeof fn.arguments === 'string' ? fn.arguments : '{}'); } catch { /* keep empty */ }
+    if (hosted && typeof fn.arguments !== 'string') throw new Error('missing tool arguments');
+    if (typeof fn.arguments === 'string') {
+      try { input = JSON.parse(fn.arguments); } catch {
+        if (hosted) throw new Error('invalid tool arguments');
+      }
+    }
     contentBlocks.push({ type: 'tool_use', id: t.id, name: fn.name, input });
   }
 
@@ -169,8 +178,10 @@ export function translateResponse(body: Record<string, unknown>): Record<string,
   };
 }
 
-export function createStreamTranslator(): Transform {
+export function createStreamTranslator({ hosted = false } = {}): Transform {
+  const decoder = new StringDecoder('utf8');
   let pending = '';
+  let failed = false;
   let firstChunk = true;
   let model = '';
   // blockIndex 0 = text; tool calls start at 1
@@ -187,12 +198,13 @@ export function createStreamTranslator(): Transform {
 
   return new Transform({
     transform(chunk: Buffer, _enc, callback) {
-      pending += chunk.toString('utf8').replace(/\r\n/g, '\n');
+      pending = (pending + decoder.write(chunk)).replace(/\r\n/g, '\n');
 
       const events = pending.split('\n\n');
       pending = events.pop() ?? '';
 
       for (const event of events) {
+        if (failed) break;
         // SSE spec: multiple `data:` lines in one event are joined with \n.
         const dataLines: string[] = [];
         for (const line of event.split('\n')) {
@@ -204,11 +216,19 @@ export function createStreamTranslator(): Transform {
         if (dataLines.length === 0) continue;
 
         const raw = dataLines.join('\n').trim();
-        if (raw === '[DONE]') continue;
+        if (!raw || raw === '[DONE]') continue;
 
         let parsed: Record<string, unknown>;
-        try { parsed = JSON.parse(raw); } catch { continue; }
+        try { parsed = JSON.parse(raw); } catch {
+          if (hosted) failed = true;
+          continue;
+        }
 
+        // A hosted request can fail after the upstream has already returned 200.
+        if (hosted && (!parsed || parsed.error)) {
+          failed = true;
+          break;
+        }
         if (typeof parsed.model === 'string') model = parsed.model;
 
         // Usage may arrive on its own chunk (choices=[], usage populated)
@@ -226,7 +246,12 @@ export function createStreamTranslator(): Transform {
         const delta = (choice.delta ?? {}) as Record<string, unknown>;
         const finishReason = choice.finish_reason as string | null;
 
-        if (firstChunk && 'role' in delta) {
+        if (hosted && (typeof delta !== 'object' ||
+            (Array.isArray(delta.tool_calls) && delta.tool_calls.some(t => !t || typeof t !== 'object')))) {
+          failed = true;
+          break;
+        }
+        if (firstChunk && ('role' in delta || (hosted && choices.length > 0))) {
           firstChunk = false;
           const msgId = typeof parsed.id === 'string'
             ? parsed.id.replace(/^chatcmpl-/, 'msg_')
@@ -250,7 +275,7 @@ export function createStreamTranslator(): Transform {
 
         const text = (typeof delta.content === 'string' && delta.content)
           ? delta.content
-          : (typeof delta.reasoning === 'string' ? delta.reasoning : '');
+          : (!hosted && typeof delta.reasoning === 'string' ? delta.reasoning : '');
         if (text) {
           this.push(`event: content_block_delta\ndata: ${JSON.stringify({
             type: 'content_block_delta', index: 0,
@@ -315,6 +340,11 @@ export function createStreamTranslator(): Transform {
     },
 
     flush(callback) {
+      if (hosted && (failed || !pendingStopReason)) {
+        this.push('event: error\ndata: {"type":"error","error":{"type":"api_error","message":"upstream stream failed"}}\n\n');
+        callback();
+        return;
+      }
       // Single termination path for both the happy case (finish_reason +
       // usage both arrived) and the degraded one (no finish_reason — Ollama
       // dropped the connection). In the happy case, the closes already ran

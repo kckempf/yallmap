@@ -103,12 +103,20 @@ export async function proxyMessages(
       const provider = providers[i];
       const hasNext = i < providers.length - 1;
       const { adapter, modelOverride } = provider;
-      const upstreamPath = adapter.path;
+      const upstreamUrl = provider.baseUrl + adapter.path;
+      const headers = adapter.gatewayHeaders
+        ? ctx.auth?.keyId && adapter.gatewayHeaders(upstreamUrl)
+        : clientHeaders;
+      if (!headers) {
+        // A configuration error must not reroute the caller's prompt to a fallback.
+        lastError = new Error(`check gateway auth, endpoint and API key for ${provider.name}`);
+        break;
+      }
       const bodyForAdapter = modelOverride ? { ...ctx.body, model: modelOverride } : ctx.body;
       const upstreamBody = Buffer.from(JSON.stringify(adapter.translateRequest(bodyForAdapter)));
 
       const upstreamHeaders = {
-        ...clientHeaders,
+        ...headers,
         'content-length': String(upstreamBody.byteLength),
       };
 
@@ -116,7 +124,7 @@ export async function proxyMessages(
         const ac = new AbortController();
         const cleanup = chainSignals(ac, c.req.raw.signal, shutdownSignal);
         try {
-          const upstream = await undiciRequest(`${provider.baseUrl}${upstreamPath}`, {
+          const upstream = await undiciRequest(upstreamUrl, {
             method: 'POST',
             headers: upstreamHeaders,
             body: upstreamBody,

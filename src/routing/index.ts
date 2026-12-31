@@ -1,4 +1,4 @@
-import { anthropicAdapter, ollamaAdapter, type ProviderAdapter } from '../adapters';
+import { anthropicAdapter, hostedChatAdapter, ollamaAdapter, type ProviderAdapter } from '../adapters';
 
 export type { ProviderAdapter };
 
@@ -42,6 +42,19 @@ export const ollama: Provider = {
   // to the cloud unintentionally. 5 minutes is generous for any practical case.
   headersTimeoutMs: 300_000,
 };
+
+function hostedChat(name: string, baseUrl: string, keyEnv: string, { requestUsage = false } = {}): Provider {
+  return { name, baseUrl, adapter: hostedChatAdapter(baseUrl, keyEnv, requestUsage) };
+}
+
+export const cheaperInference = hostedChat(
+  'cheaper-inference', 'https://api.cheaperinference.com/v1', 'CHEAPER_INFERENCE_API_KEY',
+  { requestUsage: true },
+);
+
+export const freeAI = hostedChat(
+  'freeai', 'https://www.freeai.com/api/v1', 'FREEAI_API_KEY',
+);
 
 export function chain(...providers: Provider[]): Provider[] {
   return providers;
